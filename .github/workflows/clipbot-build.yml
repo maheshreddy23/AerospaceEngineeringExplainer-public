@@ -1,0 +1,124 @@
+# Public runner copy of the private repo's clipbot-build.yml (free Actions minutes on a public repo).
+# It checks out the private repo with PRIVATE_REPO_TOKEN and writes results back there; the
+# private copy stays the source of truth. Secrets needed here: PRIVATE_REPO_TOKEN plus the ones below.
+# ClipBot v2 nightly build, runner half: transcribe sources, render picks, host media, fill the queue.
+# Steps: discover sources (YouTube API), transcribe + markers, narrate (Kaggle), render, host, queue.
+# Triggered when Claude's nightly run (or the phone) pushes clipbot/build/<date>.json (see studio/clips/build.py).
+# Pushes made by this workflow use GITHUB_TOKEN and therefore do not re-trigger it.
+# Needs PUBLIC_REPO_TOKEN to host clips as release files in AerospaceEngineeringExplainer-public.
+name: clipbot-build (public runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'Build date (YYYY-MM-DD); empty = today and tomorrow in IST'
+        required: false
+
+concurrency:
+  group: clipbot-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Code and data live in the private repo; this public repo only lends its free runner minutes.
+          repository: maheshreddy23/AerospaceEngineeringExplainer
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Tools
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg fonts-dejavu-core >/dev/null
+          pip install -q faster-whisper pillow yt-dlp
+          mkdir -p ~/.fonts
+          curl -sfL -o ~/.fonts/Montserrat-ExtraBold.ttf https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-ExtraBold.ttf
+          # Metropolis (credit line) is not on GitHub; libass falls back to another installed font.
+          fc-cache -f >/dev/null
+      - name: Source cache
+        uses: actions/cache@v4
+        with:
+          path: work
+          key: clipbot-src-${{ github.run_id }}
+          restore-keys: clipbot-src-
+      - name: Narration (VibeVoice en-Davis_man on Kaggle)
+        # Reads each picked clip's "vo" line on a free T4; a failure only means clips go out unnarrated.
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          ONLY: ${{ inputs.date }}
+        run: |
+          if [ -n "$ONLY" ]; then days="$ONLY"; else
+            days="$(TZ=Asia/Kolkata date +%F) $(TZ=Asia/Kolkata date -d tomorrow +%F)"; fi
+          files=""; for d in $days; do files="$files clipbot/build/$d.json"; done
+          n=$(python -m studio.clips.vo kernel work $files --out kernel/render.py)
+          echo "narration lines: $n"
+          [ "$n" -gt 0 ] || exit 0
+          test -n "$KAGGLE_API_TOKEN" || { echo "::warning::KAGGLE_API_TOKEN missing; clips go out unnarrated"; exit 0; }
+          pip install -q 'kaggle>=2.0' six
+          U=$(python -c "from kaggle.api.kaggle_api_extended import KaggleApi as K; a=K(); a.authenticate(); print(a.config_values['username'])")
+          cat > kernel/kernel-metadata.json <<JSON
+          {"id": "$U/aero-clipbot-vo", "title": "aero-clipbot-vo", "code_file": "render.py", "language": "python",
+           "kernel_type": "script", "is_private": true, "enable_gpu": true, "enable_internet": true,
+           "machine_shape": "NvidiaTeslaT4", "dataset_sources": [], "competition_sources": [], "kernel_sources": []}
+          JSON
+          kaggle kernels push -p kernel
+          sleep 30
+          ok=0
+          for i in $(seq 1 15); do
+            S=$(kaggle kernels status "$U/aero-clipbot-vo" 2>&1 | tail -1); echo "$(date +%H:%M) $S"
+            case "$S" in *complete*|*COMPLETE*) ok=1; break;; *error*|*ERROR*|*cancel*|*CANCEL*) break;; esac
+            sleep 60
+          done
+          mkdir -p kout
+          [ "$ok" = 1 ] && kaggle kernels output "$U/aero-clipbot-vo" -p kout || true
+          cat kout/report.json 2>/dev/null || true
+          echo "narration files: $(python -m studio.clips.vo collect kout work)"
+          n=$(python -m studio.clips.vo kernel work $files --out kernel/render.py)
+          [ "$n" -gt 0 ] || exit 0
+          # Kaggle's GPU queue did not move (seen 2-8 Dec 2026): same model, same voice, on this runner's CPU.
+          echo "::warning::Kaggle kernel not finished; narrating $n lines on the runner CPU"
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q soundfile huggingface_hub
+          mkdir -p kcpu
+          VV_WORK=$PWD/kcpu VV_TEMP=/tmp/vv python kernel/render.py
+          echo "narration files (CPU): $(python -m studio.clips.vo collect kcpu work)"
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIVATE_GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          ONLY: ${{ inputs.date }}
+        run: |
+          rc=0
+          if [ -n "$ONLY" ]; then days="$ONLY"; else
+            days="$(TZ=Asia/Kolkata date +%F) $(TZ=Asia/Kolkata date -d tomorrow +%F)"; fi
+          for d in $days; do
+            f=clipbot/build/$d.json
+            [ -f "$f" ] || continue
+            python -m studio.clips.build run "$f" --work work || rc=1
+          done
+          find work -type f -mtime +2 -delete 2>/dev/null || true
+          exit $rc
+      - name: Save the checkpoint
+        if: always()
+        run: |
+          git config user.name "clipbot"
+          git config user.email "clipbot@users.noreply.github.com"
+          git add -A clipbot/
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "clipbot: build checkpoint $(date -u +%FT%TZ)"
+          for i in 1 2 3; do git pull --rebase -q origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
+          exit 1

@@ -1,0 +1,80 @@
+# Public runner copy of the private repo's closecalls.yml (free Actions minutes on a public repo).
+# It checks out the private repo with PRIVATE_REPO_TOKEN and writes results back there; the
+# private copy stays the source of truth. Secrets needed here: PRIVATE_REPO_TOKEN plus the ones below.
+# Close Calls: narrated Shorts over licensed archive footage (studio/closecalls/build.py).
+# scout: find CC BY / NASA sources for the episodes and make contact sheets (one frame every 2 s).
+# build: render the episodes that have shots, with the Davis narration from the vo-renders branch.
+# Output goes to the cc-renders branch (force-pushed, no history). Nothing is queued or posted.
+name: closecalls (public runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "scout or build"
+        type: choice
+        options: [scout, build]
+        default: scout
+      episodes:
+        description: "Episode ids, space separated (e.g. cc01 cc02); empty = all"
+        required: false
+
+concurrency:
+  group: closecalls
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Code and data live in the private repo; this public repo only lends its free runner minutes.
+          repository: maheshreddy23/AerospaceEngineeringExplainer
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Tools
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg fonts-dejavu-core >/dev/null
+          pip install -q "yt-dlp[default]" numpy
+          node --version
+          mkdir -p ~/.fonts
+          curl -sfL -o ~/.fonts/Montserrat-ExtraBold.ttf https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-ExtraBold.ttf
+          fc-cache -f >/dev/null
+      - name: Source cache
+        uses: actions/cache@v4
+        with:
+          path: work
+          key: closecalls-src-${{ github.run_id }}
+          restore-keys: closecalls-src-
+      - name: Narration from vo-renders
+        if: ${{ inputs.mode == 'build' }}
+        run: |
+          git fetch -q --depth=1 origin vo-renders
+          mkdir -p vo && git --work-tree=vo checkout FETCH_HEAD -- .
+          ls -la vo
+      - name: Run
+        env:
+          PRIVATE_GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python -m studio.closecalls.build ${{ inputs.mode }} ${{ inputs.episodes }} --work work --out ccout --narration-dir vo
+      - name: Publish to cc-renders
+        if: always()
+        run: |
+          ls ccout | grep -q . || { echo "nothing to publish"; exit 1; }
+          cd ccout
+          git init -q -b cc-renders
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Close Calls ${{ inputs.mode }}: ${{ inputs.episodes }} (${GITHUB_SHA::8})"
+          git push -f "https://x-access-token:${{ secrets.PRIVATE_REPO_TOKEN }}@github.com/maheshreddy23/AerospaceEngineeringExplainer.git" cc-renders

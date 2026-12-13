@@ -1,0 +1,52 @@
+# Public runner copy of the private repo's own-comments.yml (free Actions minutes on a public repo).
+# It checks out the private repo with PRIVATE_REPO_TOKEN and writes results back there; the
+# private copy stays the source of truth. Secrets needed here: PRIVATE_REPO_TOKEN plus the ones below.
+# Our own comment under every channel video (studio/clips/own_comments.py).
+# audit: read-only list of uploads without our comment. post: posts clipbot/comments/plan.json (texts Mahesh approved).
+name: own-comments (public runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [audit, post]
+        default: audit
+
+concurrency:
+  group: own-comments
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Code and data live in the private repo; this public repo only lends its free runner minutes.
+          repository: maheshreddy23/AerospaceEngineeringExplainer
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python -m studio.clips.own_comments ${{ inputs.mode }}
+      - name: Save
+        if: always()
+        run: |
+          git config user.name "clipbot"
+          git config user.email "clipbot@users.noreply.github.com"
+          git add -A clipbot/comments
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "own comments: ${{ inputs.mode }} $(date -u +%FT%TZ)"
+          for i in 1 2 3; do git pull --rebase -q origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
+          exit 1

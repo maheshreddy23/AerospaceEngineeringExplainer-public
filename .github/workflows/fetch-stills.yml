@@ -1,0 +1,36 @@
+# Public runner copy of the private repo's fetch-stills.yml (free Actions minutes on a public repo).
+# It checks out the private repo with PRIVATE_REPO_TOKEN and writes results back there; the
+# private copy stays the source of truth. Secrets needed here: PRIVATE_REPO_TOKEN plus the ones below.
+# Fetch public-domain / CC BY stills and paper pages for videos (studio/media/stills.py).
+# Reads media/stills_request.json; publishes stills/ to the media-stills branch (force-pushed).
+name: fetch-stills (public runner)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Code and data live in the private repo; this public repo only lends its free runner minutes.
+          repository: maheshreddy23/AerospaceEngineeringExplainer
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get -qq update && sudo apt-get -qq install -y poppler-utils >/dev/null
+      - run: python -m studio.media.stills
+      - name: Publish
+        run: |
+          cd stills
+          git init -q && git checkout -q -b media-stills
+          git config user.name "media" && git config user.email "media@users.noreply.github.com"
+          git add -A && git commit -qm "stills $(date -u +%FT%TZ)"
+          git push -q -f "https://x-access-token:${{ secrets.PRIVATE_REPO_TOKEN }}@github.com/maheshreddy23/AerospaceEngineeringExplainer.git" media-stills

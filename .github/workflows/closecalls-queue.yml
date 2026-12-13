@@ -1,0 +1,54 @@
+# Public runner copy of the private repo's closecalls-queue.yml (free Actions minutes on a public repo).
+# It checks out the private repo with PRIVATE_REPO_TOKEN and writes results back there; the
+# private copy stays the source of truth. Secrets needed here: PRIVATE_REPO_TOKEN plus the ones below.
+# Queue finished Close Calls / Papers Shorts for the ClipBot poster (studio/closecalls/queue.py).
+# Dispatch only after Mahesh has said yes to the posts, dates and slots. Media comes from the
+# cc-queue branch (items.json, <episode>.mp4, <episode>-bg.jpg); items already queued are skipped.
+name: closecalls-queue (public runner)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: closecalls-queue
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Code and data live in the private repo; this public repo only lends its free runner minutes.
+          repository: maheshreddy23/AerospaceEngineeringExplainer
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Media
+        run: |
+          git fetch -q origin cc-queue
+          mkdir -p media && git --work-tree=media checkout origin/cc-queue -- . && git reset -q
+          ls -la media
+      - name: Queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python -m studio.closecalls.queue media
+      - name: Save the queue
+        if: always()
+        run: |
+          git config user.name "clipbot"
+          git config user.email "clipbot@users.noreply.github.com"
+          git add -A clipbot/queue
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "closecalls: queue $(date -u +%FT%TZ)"
+          for i in 1 2 3; do git pull --rebase -q origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
+          exit 1

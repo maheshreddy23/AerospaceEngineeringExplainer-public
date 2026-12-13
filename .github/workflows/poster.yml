@@ -1,0 +1,135 @@
+# Public runner copy of the private repo's clipbot-poster.yml (free Actions minutes on a public repo).
+# It checks out the private repo with PRIVATE_REPO_TOKEN and writes results back there; the
+# private copy stays the source of truth. Secrets needed here: PRIVATE_REPO_TOKEN plus the ones below.
+# ClipBot v2 poster: publishes queued clips (clipbot/queue/<date>.json) at their slots.
+# Slots (IST) 06:30, 11:40, 19:30, 21:50, each posted within +/-15 min (Mahesh, 24 Nov 2026).
+# The timer is cron-job.org (job "ClipBot poster", Asia/Kolkata, minutes 0/15/30/45 of hours
+# 6,7,11,12,19,20,21,22): it calls workflow_dispatch with source=cron. GitHub's own schedule was
+# removed on 26 Nov: runs came hours late or not at all, and they cost minutes we need.
+# Runs with nothing due stop after one short check. The 15-min grid gives each slot a run inside
+# its +/-15 min window, a catch-up run, and runs ~30-45 min after that finish the Story hand-off.
+# Every step is checkpointed in the queue file and the accounts are checked first: nothing posts twice.
+#
+# Timer runs (source=cron) post only while clipbot/config.json has "poster_enabled": true (the on/off switch).
+# Secrets: YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN, IG_ACCESS_TOKEN, IG_USER_ID.
+# Also PUBLIC_REPO_TOKEN (fine-grained, contents:write on AerospaceEngineeringExplainer-public): hosts
+# each Story card (drawn at post time with its own Short's link) and refreshes the /latest/ page. Without the posting secrets a run is a dry run.
+name: poster (public runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only print what would be posted'
+        type: boolean
+        default: true
+      verify:
+        description: 'Only test that the credentials work (posts nothing)'
+        type: boolean
+        default: false
+      comments:
+        description: 'Post the missing first comments (pending, refused or never tried) of the last comment_days days'
+        type: boolean
+        required: false
+        default: false
+      comment_days:
+        description: 'How many days back the comments run looks'
+        required: false
+        default: '5'
+      story_mode:
+        description: 'handoff = phone ping, card after 30 min; auto = post the Story card at once'
+        type: string
+        default: handoff
+      source:
+        description: 'cron = an outside timer (cron-job.org or the phone): behave like a scheduled run'
+        type: string
+        default: manual
+
+concurrency:
+  group: clipbot-poster
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Code and data live in the private repo; this public repo only lends its free runner minutes.
+          repository: maheshreddy23/AerospaceEngineeringExplainer
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Anything due?
+        id: due
+        run: |
+          if python -m studio.clips.poster due; then echo "go=true" >> "$GITHUB_OUTPUT"; else echo "go=false" >> "$GITHUB_OUTPUT"; fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.source }}" != "cron" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Check secrets (manual runs only)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          PUBLIC_REPO_TOKEN: ${{ github.token }}
+        run: |
+          miss=""
+          for k in YT_CLIENT_ID YT_CLIENT_SECRET YT_REFRESH_TOKEN IG_ACCESS_TOKEN IG_USER_ID PUBLIC_REPO_TOKEN; do
+            [ -n "${!k}" ] && echo "$k: set" || { echo "$k: MISSING"; miss="$miss $k"; }
+          done
+          [ -z "$miss" ] || { echo "::error::missing secrets:$miss"; exit 1; }
+      - name: Tools (Story card)
+        if: steps.due.outputs.go == 'true'
+        run: |
+          pip install -q pillow
+          mkdir -p ~/.cache/aero-studio/fonts
+          curl -sfL -o ~/.cache/aero-studio/fonts/Montserrat-ExtraBold.ttf https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-ExtraBold.ttf
+      - name: Post due clips
+        if: steps.due.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.source != 'cron' && inputs.dry_run }}
+          CLIPBOT_STORY_MODE: ${{ inputs.story_mode || 'handoff' }}
+        run: |
+          if { [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.source }}" = "cron" ]; } && ! python -c "import json,sys; sys.exit(0 if json.load(open('clipbot/config.json')).get('poster_enabled') else 1)"; then
+            echo "poster switched off in clipbot/config.json"; exit 0; fi
+          if [ "${{ inputs.verify }}" = "true" ]; then python -m studio.clips.poster verify; exit $?; fi
+          if [ "${{ inputs.comments }}" = "true" ]; then python -m studio.clips.poster comments --days "${{ inputs.comment_days || '5' }}"; exit 0; fi
+          if [ "$DRY" = "true" ]; then python -m studio.clips.poster run --dry-run; else python -m studio.clips.poster run; fi
+      - name: Save the queue checkpoint
+        if: always()
+        run: |
+          git config user.name "clipbot"
+          git config user.email "clipbot@users.noreply.github.com"
+          git add -A clipbot/   # one pathspec: a missing folder must not make git add skip everything
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "clipbot: posting checkpoint $(date -u +%FT%TZ)"
+          for i in 1 2 3; do git pull --rebase -q origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
+          exit 1
+      - name: Refresh the public Latest Shorts page
+        if: always()
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          f=clipbot/queue/public/shorts.json
+          if [ -z "$TOKEN" ] || [ ! -f "$f" ]; then echo "skipped"; exit 0; fi
+          git clone -q --depth 1 "https://x-access-token:${TOKEN}@github.com/maheshreddy23/AerospaceEngineeringExplainer-public.git" pub
+          cp "$f" pub/latest/shorts.json
+          cd pub
+          git config user.name "clipbot"; git config user.email "clipbot@users.noreply.github.com"
+          git add latest/shorts.json
+          git diff --cached --quiet && { echo "page unchanged"; exit 0; }
+          git commit -qm "latest: today's Shorts" && git push -q origin HEAD:main
