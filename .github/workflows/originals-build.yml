@@ -1,0 +1,164 @@
+# Public runner copy of the private repo's originals-build.yml (free Actions minutes on a public repo).
+# It checks out the private repo with PRIVATE_REPO_TOKEN and writes results back there; the
+# private copy stays the source of truth. Pushes to shorts/originals/** in the private repo start it
+# through private-watch.yml.
+# Original Shorts: narrate (Davis on Kaggle), render, host and queue the approved episodes listed in
+# shorts/originals/schedule.json for today and tomorrow (IST). The clipbot-poster workflow publishes
+# them at their slots like any queued clip. No Claude involved, so the usage limit cannot stop it.
+name: originals-build (public runner)
+
+on:
+  schedule:
+    - cron: '17 7 * * *'      # 12:47 IST: builds today's and tomorrow's evening slots
+    - cron: '17 15 * * *'     # 20:47 IST: second pass, collects narration a queued Kaggle kernel finished late
+  workflow_dispatch:
+    inputs:
+      dates:
+        description: 'Dates (YYYY-MM-DD, space separated); empty = today and tomorrow in IST'
+        required: false
+      test:
+        description: 'Episode ids to render for review only (private release originals-test); nothing is queued or uploaded to YouTube'
+        required: false
+
+concurrency:
+  group: originals-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Code and data live in the private repo; this public repo only lends its free runner minutes.
+          repository: maheshreddy23/AerospaceEngineeringExplainer
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Tools
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg fonts-dejavu-core >/dev/null
+          pip install -q pillow
+          mkdir -p ~/.fonts
+          for w in ExtraBold SemiBold Medium; do
+            curl -sfL -o ~/.fonts/Montserrat-$w.ttf https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-$w.ttf
+          done
+          fc-cache -f >/dev/null
+      - name: Dates
+        id: d
+        run: |
+          d="${{ inputs.dates }}"
+          [ -n "$d" ] || d="$(TZ=Asia/Kolkata date +%F) $(TZ=Asia/Kolkata date -d tomorrow +%F)"
+          echo "dates=$d" >> "$GITHUB_OUTPUT"
+          t="${{ inputs.test }}"
+          if [ -n "$t" ]; then echo "kargs=--episodes $t" >> "$GITHUB_OUTPUT"; else echo "kargs=$d" >> "$GITHUB_OUTPUT"; fi
+          python -m studio.shorts.run check
+      - name: Narration cache (restore)
+        uses: actions/cache/restore@v4
+        with:
+          path: work/vo
+          key: originals-vo-${{ github.run_id }}
+          restore-keys: originals-vo-
+      - name: Narration (VibeVoice en-Davis_man on Kaggle)
+        # Kaggle's free T4 queue can hold a kernel for over an hour. A run never re-pushes a kernel that is
+        # still queued or running (that would restart its wait); it collects finished output first.
+        timeout-minutes: 85
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_WAIT: 6      # minutes; the free GPU queue has not moved since 2 Dec, the CPU does the rest
+        run: |
+          D="${{ steps.d.outputs.kargs }}"
+          n=$(python -m studio.shorts.run kernel work $D --out kernel/render.py)
+          echo "narration lines needed: $n"
+          [ "$n" -gt 0 ] || exit 0
+          test -n "$KAGGLE_API_TOKEN" || { echo "::error::KAGGLE_API_TOKEN missing"; exit 1; }
+          pip install -q 'kaggle>=2.0' six
+          U=$(python -c "from kaggle.api.kaggle_api_extended import KaggleApi as K; a=K(); a.authenticate(); print(a.config_values['username'])")
+          K="$U/aero-originals-vo"
+          S=$(kaggle kernels status "$K" 2>&1 | tail -1); echo "existing kernel: $S"
+          case "$S" in
+            *complete*|*COMPLETE*)
+              mkdir -p kout && kaggle kernels output "$K" -p kout >/dev/null 2>&1 || true
+              echo "collected earlier output: $(python -m studio.clips.vo collect kout work)"
+              n=$(python -m studio.shorts.run kernel work $D --out kernel/render.py)
+              echo "still needed: $n";;
+          esac
+          [ "$n" -gt 0 ] || exit 0
+          case "$S" in
+            *QUEUED*|*queued*|*RUNNING*|*running*) echo "kernel already waiting on Kaggle; not re-pushing";;
+            *)
+              cat > kernel/kernel-metadata.json <<JSON
+          {"id": "$K", "title": "aero-originals-vo", "code_file": "render.py", "language": "python",
+           "kernel_type": "script", "is_private": true, "enable_gpu": true, "enable_internet": true,
+           "machine_shape": "NvidiaTeslaT4", "dataset_sources": [], "competition_sources": [], "kernel_sources": []}
+          JSON
+              kaggle kernels push -p kernel
+              sleep 30;;
+          esac
+          ok=0
+          for i in $(seq 1 ${KAGGLE_WAIT:-20}); do
+            S=$(kaggle kernels status "$K" 2>&1 | tail -1); echo "$(date +%H:%M) $S"
+            case "$S" in *complete*|*COMPLETE*) ok=1; break;; *error*|*ERROR*|*cancel*|*CANCEL*) break;; esac
+            sleep 60
+          done
+          mkdir -p kout
+          [ "$ok" = 1 ] && kaggle kernels output "$K" -p kout || true
+          cat kout/report.json 2>/dev/null || true
+          echo "narration files: $(python -m studio.clips.vo collect kout work)"
+          n=$(python -m studio.shorts.run kernel work $D --out kernel/render.py)
+          [ "$n" -gt 0 ] || exit 0
+          # Kaggle's GPU queue did not move: read the same lines with the same model on this runner's CPU.
+          echo "::warning::Kaggle kernel not finished; narrating $n lines on the runner CPU"
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q soundfile huggingface_hub
+          mkdir -p kcpu
+          VV_WORK=$PWD/kcpu VV_TEMP=/tmp/vv python kernel/render.py
+          echo "narration files (CPU): $(python -m studio.clips.vo collect kcpu work)"
+      - name: Word timings (faster-whisper) for subtitles and word-synced drawings
+        run: |
+          ls work/vo/*.wav >/dev/null 2>&1 || exit 0
+          pip install -q faster-whisper numpy
+          python -m studio.shorts.align work/vo
+      - name: Narration cache (save, even if a later step fails)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: work/vo
+          key: originals-vo-${{ github.run_id }}
+      - name: Test render for review (private release originals-test)
+        if: inputs.test != ''
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          GH_REPO: maheshreddy23/AerospaceEngineeringExplainer
+        run: |
+          mkdir -p test
+          for e in ${{ inputs.test }}; do
+            python -m studio.shorts.render "shorts/originals/episodes/$e.json" "test/$e.mp4" --wavs work/vo --photos test/photos
+          done
+          gh release view originals-test >/dev/null 2>&1 || gh release create originals-test --title "Original Shorts test renders" --notes "Review renders, not published."
+          gh release upload originals-test test/*.mp4 --clobber
+      - name: Render and queue
+        if: inputs.test == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIVATE_GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python -m studio.shorts.run build work ${{ steps.d.outputs.dates }}
+      - name: Save the queue
+        if: always()
+        run: |
+          git config user.name "clipbot"
+          git config user.email "clipbot@users.noreply.github.com"
+          git add -A clipbot/queue
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "originals: queued $(date -u +%FT%TZ)"
+          for i in 1 2 3; do git pull --rebase -q origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
+          exit 1

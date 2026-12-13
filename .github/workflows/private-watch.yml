@@ -1,0 +1,54 @@
+# Starts the public runner's builds when the private repo changes, in place of the private repo's
+# push triggers (switched off on 14 Dec 2026 so builds stop using the private repo's paid minutes).
+# Every 20 minutes it asks the private repo for commits on main since this repo last ran the matching
+# workflow, and dispatches that workflow once if there are any. Public-repo minutes are free.
+#   clipbot/build/*.json      -> clipbot-build.yml
+#   studio/voice/kaggle/**    -> tts.yml
+#   shorts/originals/**       -> originals-build.yml
+name: private-watch
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: private-watch
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+      PRIV: maheshreddy23/AerospaceEngineeringExplainer
+      PUB: ${{ github.repository }}
+    steps:
+      - name: Dispatch builds for new private commits
+        run: |
+          set -u
+          test -n "$PRIVATE_TOKEN" || { echo "::error::PRIVATE_REPO_TOKEN is missing"; exit 1; }
+          fallback=$(date -u -d '-40 min' +%FT%TZ)
+          check() {  # check <workflow file> <path filter...>
+            wf=$1; shift
+            last=$(gh api "repos/$PUB/actions/workflows/$wf/runs?per_page=1" --jq '.workflow_runs[0].created_at // empty' 2>/dev/null)
+            since=${last:-$fallback}
+            n=0
+            for p in "$@"; do
+              c=$(GH_TOKEN=$PRIVATE_TOKEN gh api "repos/$PRIV/commits?sha=main&path=$p&since=$since&per_page=20" --jq 'length')
+              n=$((n + ${c:-0}))
+            done
+            echo "$wf: $n new commit(s) since $since"
+            if [ "$n" -gt 0 ]; then
+              gh api -X POST "repos/$PUB/actions/workflows/$wf/dispatches" -f ref=main && echo "  dispatched $wf"
+            fi
+          }
+          check clipbot-build.yml clipbot/build
+          check tts.yml studio/voice/kaggle
+          check originals-build.yml shorts/originals
