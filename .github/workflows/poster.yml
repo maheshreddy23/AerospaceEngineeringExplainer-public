@@ -51,6 +51,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write   # starts private-watch and the originals build (GitHub's own schedule runs them late or not at all)
 
 jobs:
   post:
@@ -133,3 +134,16 @@ jobs:
           git add latest/shorts.json
           git diff --cached --quiet && { echo "page unchanged"; exit 0; }
           git commit -qm "latest: today's Shorts" && git push -q origin HEAD:main
+      - name: Start the build watcher (and the originals build at 12:45 and 20:45 IST)
+        # GitHub ran private-watch's schedule once on 14 Dec instead of every 20 min, and never ran the
+        # originals schedule, so the outside timer that runs this poster starts them too.
+        if: always() && inputs.source == 'cron'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/private-watch.yml/dispatches" -f ref=main || true
+          hm=$(TZ=Asia/Kolkata date +%H%M)
+          case "$hm" in 124[5-9]|125[0-9]|204[5-9]|205[0-9])
+            gh api -X POST "repos/${{ github.repository }}/actions/workflows/originals-build.yml/dispatches" -f ref=main || true
+            echo "originals-build started";;
+          esac
