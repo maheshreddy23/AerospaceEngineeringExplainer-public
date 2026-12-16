@@ -1,0 +1,44 @@
+# Public runner copy of the private repo's clipbot-youtube-edit.yml (free Actions minutes on a public repo).
+# Applies a clipbot/requests/*.json channel edit from the private repo (retitles, playlists, take-downs,
+# make_private) with the YT_* secrets. Dispatch only.
+name: youtube-edit (public runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: 'Request file under clipbot/requests/ in the private repo'
+        required: true
+      dry_run:
+        description: 'Only print what would change'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: maheshreddy23/AerospaceEngineeringExplainer
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          REQ: ${{ inputs.request }}
+          DRY: ${{ inputs.dry_run }}
+        run: |
+          case "$REQ" in */*|*..*) echo "file name only"; exit 1;; esac
+          if [ "$DRY" = "true" ]; then python -m studio.clips.yt_manage "clipbot/requests/$REQ" --dry-run
+          else python -m studio.clips.yt_manage "clipbot/requests/$REQ"; fi
