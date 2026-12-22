@@ -1,6 +1,6 @@
 # Public runner copy of the private repo's clipbot-youtube-edit.yml (free Actions minutes on a public repo).
-# Applies a clipbot/requests/*.json channel edit from the private repo (retitles, playlists, take-downs,
-# make_private) with the YT_* secrets. Dispatch only.
+# It checks out the private repo with PRIVATE_REPO_TOKEN and applies a clipbot/requests/*.json channel
+# edit (retitles, playlists, take-downs) with the YT_* secrets. Manual only.
 name: youtube-edit (public runner)
 
 on:
@@ -20,7 +20,7 @@ permissions:
 jobs:
   edit:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +36,7 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
           REQ: ${{ inputs.request }}
           DRY: ${{ inputs.dry_run }}
         run: |
