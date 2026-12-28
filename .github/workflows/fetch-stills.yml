@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: sudo apt-get -qq update && sudo apt-get -qq install -y poppler-utils >/dev/null
+      - run: sudo apt-get -qq update && sudo apt-get -qq install -y poppler-utils ffmpeg >/dev/null
       - run: python -m studio.media.stills
       - name: Publish
         run: |
